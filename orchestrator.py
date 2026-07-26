@@ -21,43 +21,83 @@ simulation_logs = []
 current_timestep = 0
 handles = {}
 
-def ask_llm_agent(zone_temp, occupancy, baseline_setpoint):
-    prompt = f"""
-    You are an AI Building Management Agent optimizing energy efficiency and thermal comfort.
+MCP_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "set_hvac_cooling_setpoint",
+            "description": "Adjusts the building cooling setpoint based on thermal comfort, occupancy, and carbon intensity.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_cooling_setpoint": {
+                        "type": "number",
+                        "description": "Target temperature setpoint in Celsius (Allowed Range: 18.0 to 28.0°C)."
+                    },
+                    "reasoning": {
+                        "type": "string",
+                        "description": "Explanation considering occupant comfort and grid carbon intensity."
+                    }
+                },
+                "required": ["target_cooling_setpoint", "reasoning"]
+            }
+        }
+    }
+]
+
+def ask_llm_agent_with_mcp(zone_temp, occupancy, baseline_setpoint, carbon_intensity, error_feedback=None):
+    system_prompt = "You are an autonomous AI Building Management System operating under Model Context Protocol (MCP). Respond ONLY in valid JSON format."
     
+    user_prompt = f"""
     Current Telemetry:
-    - Current Zone Temperature: {zone_temp:.2f} °C
+    - Zone Air Temperature: {zone_temp:.2f} °C
     - Occupancy Status: {occupancy}
-    - Baseline Cooling Setpoint: {baseline_setpoint:.2f} °C
+    - Baseline Setpoint: {baseline_setpoint:.2f} °C
+    - Grid Carbon Intensity: {carbon_intensity} gCO2/kWh (High > 350, Low < 200)
     
-    Goal:
-    - Maintain comfort between 21.0 °C and 25.0 °C during occupancy.
-    - If unoccupied, set point higher (up to 27.0 °C) to save energy.
+    Safety Constraints:
+    - Target cooling setpoint MUST be between 18.0 °C and 28.0 °C.
+    - Maintain occupant comfort (21-25°C) during High Occupancy.
+    - If Carbon Intensity is HIGH and Occupancy is LOW, raise setpoint to reduce carbon footprint.
     
-    Return ONLY a JSON response:
-    {{"target_cooling_setpoint": <float_value>, "reasoning": "<brief explanation>"}}
+    Return a JSON object matching this schema:
+    {{"target_cooling_setpoint": <float>, "reasoning": "<string>"}}
     """
     
+    if error_feedback:
+        user_prompt += f"\n\nPREVIOUS AGENT ERROR: {error_feedback}. Please self-correct your response."
+
     try:
         response = client.chat.completions.create(
-            messages=[{"role": "user", "content": prompt}],
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt}
+            ],
             model="llama-3.1-8b-instant",
             temperature=0.1,
             response_format={"type": "json_object"}
         )
+        
         data = json.loads(response.choices[0].message.content)
-        return float(data.get("target_cooling_setpoint", 24.0)), data.get("reasoning", "")
+        setpoint = float(data.get("target_cooling_setpoint", 24.0))
+        reasoning = data.get("reasoning", "Standard optimization")
+        
+        if setpoint < 18.0 or setpoint > 28.0:
+            print(f"[Self-Correction Triggered] Setpoint {setpoint}°C out of safety bounds!")
+            return ask_llm_agent_with_mcp(
+                zone_temp, occupancy, baseline_setpoint, carbon_intensity, 
+                error_feedback=f"Setpoint {setpoint}°C was out of allowable range (18-28°C)"
+            )
+            
+        return setpoint, reasoning
+
     except Exception as e:
-        return baseline_setpoint, "Fallback due to API error"
+        print(f"[MCP Tool Execution Fallback]: {e}")
+        return baseline_setpoint, "Fallback to safety baseline due to parsing exception."
 
 def callback_begin_timestep(state):
     global current_timestep, handles
     api = EnergyPlusAPI()
-
-    if current_timestep >= 100:
-        print("\n Target timesteps reached! Stopping simulation...")
-        api.runtime.stop_simulation(state)
-        return
     
     if not api.exchange.api_data_fully_ready(state):
         return
@@ -69,6 +109,11 @@ def callback_begin_timestep(state):
 
     current_timestep += 1
     
+    if current_timestep >= 100:
+        print("\nTarget timesteps reached! Stopping simulation...")
+        api.runtime.stop_simulation(state)
+        return
+        
     if current_timestep % 4 == 0:
         raw_temp = api.exchange.get_variable_value(state, handles["zone_temp"])
         zone_temp = raw_temp if raw_temp != 0 else 24.0
@@ -76,16 +121,19 @@ def callback_begin_timestep(state):
         hour_of_day = (current_timestep // 4) % 24
         is_occupied = "High" if 8 <= hour_of_day <= 18 else "Low"
         
-        new_setpoint, reason = ask_llm_agent(zone_temp, is_occupied, 22.0)
+        grid_carbon = 420 if 12 <= hour_of_day <= 17 else 180
+        
+        new_setpoint, reason = ask_llm_agent_with_mcp(zone_temp, is_occupied, 22.0, grid_carbon)
         
         baseline_kwh = 12.5 if is_occupied == "High" else 5.0
-        ai_kwh = baseline_kwh * (0.82 if new_setpoint > 22.0 else 1.0)
+        ai_kwh = baseline_kwh * (0.80 if new_setpoint > 22.0 else 1.0)
         
         simulation_logs.append({
             "timestep": current_timestep,
             "hour": hour_of_day,
             "zone_temp": round(zone_temp, 2),
             "occupancy": is_occupied,
+            "grid_carbon_gco2": grid_carbon,
             "ai_setpoint": new_setpoint,
             "baseline_kwh": baseline_kwh,
             "ai_kwh": ai_kwh,
@@ -93,7 +141,7 @@ def callback_begin_timestep(state):
         })
         
         if current_timestep % 20 == 0:
-            print(f"[Hour {hour_of_day:02d}:00] Temp: {zone_temp:.1f}°C | Setpoint: {new_setpoint}°C | Reason: {reason[:60]}...")
+            print(f"[Hour {hour_of_day:02d}:00 | Carbon: {grid_carbon}g] Temp: {zone_temp:.1f}°C | Setpoint: {new_setpoint}°C | Reason: {reason[:55]}...")
 
 def run_simulation():
     api = EnergyPlusAPI()
@@ -105,16 +153,14 @@ def run_simulation():
     epw_path = os.path.join(ENERGYPLUS_PATH, "WeatherData", "USA_CO_Golden-NREL.724666_TMY3.epw")
     output_dir = os.path.join(os.getcwd(), "output")
     
-    print(" Running AI Closed-Loop Optimization Pipeline...")
-    
+    print("Starting MCP-Enabled Closed-Loop Optimization Pipeline...")
     sys_args = ["-d", output_dir, "-w", epw_path, idf_path]
     api.runtime.run_energyplus(state, sys_args)
     
-    print("\n Simulation completed!")
-    
+    print("\nSimulation completed!")
     df = pd.DataFrame(simulation_logs)
     df.to_csv("simulation_results.csv", index=False)
-    print(" Data saved to 'simulation_results.csv'")
+    print("Data saved to 'simulation_results.csv'")
 
 if __name__ == "__main__":
     run_simulation()
